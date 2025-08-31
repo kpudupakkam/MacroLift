@@ -1,12 +1,22 @@
 import SwiftUI
 import UIKit
+import Combine
 
+// =====================================
+// MARK: - Config
+// =====================================
+
+private let defaultQuickAddStartHour = 9
+private let workoutsPersistenceFilename = "workouts_v1.json"
+private let workoutsAutosaveDebounce: TimeInterval = 0.35
+
+// =====================================
 // MARK: - Model
+// =====================================
 
 enum MuscleGroup: String, CaseIterable, Identifiable, Codable {
     case chest, back, shoulders, legs, arms, core
     var id: String { rawValue }
-
     var title: String {
         switch self {
         case .chest: "Chest"
@@ -44,25 +54,23 @@ struct WorkoutSet: Identifiable, Codable, Equatable {
     var weight: Double
     var reps: Int
     var isCompleted: Bool
-
     init(id: UUID = UUID(), weight: Double, reps: Int, isCompleted: Bool = false) {
         self.id = id
         self.weight = weight
         self.reps = reps
         self.isCompleted = isCompleted
     }
-
     var volume: Double { weight * Double(reps) }
 }
 
 struct WorkoutEntry: Identifiable, Codable, Equatable {
     let id: UUID
-    var date: Date            // Interpreted as START TIME for calendar view
+    var date: Date
     var exercise: String
     var muscle: MuscleGroup
     var setsDetail: [WorkoutSet]
 
-    init(id: UUID = UUID(), date: Date, exercise: String, muscle: MuscleGroup, weight: Double, reps: Int, sets: Int, notes: String? = nil) {
+    init(id: UUID = UUID(), date: Date, exercise: String, muscle: MuscleGroup, weight: Double, reps: Int, sets: Int) {
         self.id = id
         self.date = date
         self.exercise = exercise
@@ -71,31 +79,84 @@ struct WorkoutEntry: Identifiable, Codable, Equatable {
     }
 
     var plannedSets: Int { setsDetail.count }
-    var detailLine: String {
-        if let first = setsDetail.first {
-            return "\(plannedSets) sets: \(Int(first.weight)) lbs × \(first.reps) reps"
-        } else { return "0 sets" }
-    }
-
     var completedSets: Int { setsDetail.filter { $0.isCompleted }.count }
     var completedReps: Int { setsDetail.filter { $0.isCompleted }.reduce(0) { $0 + $1.reps } }
     var completedVolume: Double { setsDetail.filter { $0.isCompleted }.reduce(0) { $0 + $1.volume } }
+    var detailLine: String {
+        guard let first = setsDetail.first else { return "0 sets" }
+        return "\(plannedSets) sets: \(Int(first.weight)) lbs × \(first.reps) reps"
+    }
+    var isCompleted: Bool { plannedSets > 0 && completedSets == plannedSets }
 }
 
-// MARK: - ViewModel
+// =====================================
+// MARK: - Editing Payloads
+// =====================================
 
+private struct EditingSet: Identifiable {
+    let entryID: UUID
+    var set: WorkoutSet
+    var id: UUID { `set`.id }
+}
+
+private struct EditingWorkoutEntry: Identifiable {
+    let entry: WorkoutEntry
+    var id: UUID { entry.id }
+}
+
+// =====================================
+// MARK: - Persistence Layer
+// =====================================
+
+private struct PersistedWorkoutsEnvelope: Codable {
+    let version: Int
+    let savedAt: Date
+    let entries: [WorkoutEntry]
+}
+
+@MainActor
 final class WorkoutViewModel: ObservableObject {
-    @Published var entries: [WorkoutEntry] = []
+    @Published private(set) var entries: [WorkoutEntry] = []
 
+    private var cancellables = Set<AnyCancellable>()
+    private var fileURL: URL {
+        FileManager.default
+            .urls(for: .documentDirectory, in: .userDomainMask)
+            .first!
+            .appendingPathComponent(workoutsPersistenceFilename)
+    }
+
+    init() {
+        loadFromDisk()
+        $entries
+            .dropFirst()
+            .removeDuplicates()
+            .debounce(for: .seconds(workoutsAutosaveDebounce), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in self?.persistToDisk() }
+            .store(in: &cancellables)
+    }
+
+    // CRUD
     func add(_ e: WorkoutEntry) { entries.insert(e, at: 0) }
-    func addMany(_ arr: [WorkoutEntry]) { entries.insert(contentsOf: arr, at: 0) }
+    func append(_ e: WorkoutEntry) { entries.append(e) }
     func remove(_ e: WorkoutEntry) { entries.removeAll { $0.id == e.id } }
 
     func toggleSet(entryID: UUID, setID: UUID) {
         guard let eIdx = entries.firstIndex(where: { $0.id == entryID }),
               let sIdx = entries[eIdx].setsDetail.firstIndex(where: { $0.id == setID }) else { return }
         entries[eIdx].setsDetail[sIdx].isCompleted.toggle()
+        persistToDiskAsync()
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+    }
+
+    func toggleEntryCompletion(entryID: UUID) {
+        guard let idx = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        let all = entries[idx].setsDetail.allSatisfy { $0.isCompleted }
+        for i in entries[idx].setsDetail.indices {
+            entries[idx].setsDetail[i].isCompleted = !all
+        }
+        persistToDiskAsync()
+        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
     }
 
     func updateSet(entryID: UUID, setID: UUID, weight: Double, reps: Int) {
@@ -103,10 +164,77 @@ final class WorkoutViewModel: ObservableObject {
               let sIdx = entries[eIdx].setsDetail.firstIndex(where: { $0.id == setID }) else { return }
         entries[eIdx].setsDetail[sIdx].weight = weight
         entries[eIdx].setsDetail[sIdx].reps = reps
+        persistToDiskAsync()
     }
+
+    func updateEntry(entryID: UUID, exercise: String, muscle: MuscleGroup, weight: Double, reps: Int, sets: Int) {
+        guard let idx = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        entries[idx].exercise = exercise
+        entries[idx].muscle = muscle
+        var newSets: [WorkoutSet] = []
+        for _ in 0..<max(sets,0) {
+            newSets.append(WorkoutSet(weight: weight, reps: reps))
+        }
+        entries[idx].setsDetail = newSets
+        persistToDiskAsync()
+    }
+
+    func updateEntrySets(entryID: UUID, exercise: String, muscle: MuscleGroup, sets: [WorkoutSet]) {
+        guard let idx = entries.firstIndex(where: { $0.id == entryID }) else { return }
+        entries[idx].exercise = exercise
+        entries[idx].muscle = muscle
+        entries[idx].setsDetail = sets
+        persistToDiskAsync()
+    }
+
+    private func persistToDisk() {
+        let envelope = PersistedWorkoutsEnvelope(version: 2, savedAt: Date(), entries: entries)
+        do {
+            let data = try JSONEncoder().encode(envelope)
+            try data.write(to: fileURL, options: [.atomic])
+        } catch {
+            #if DEBUG
+            print("Save error:", error)
+            #endif
+        }
+    }
+
+    private func persistToDiskAsync() {
+        let snapshot = entries
+        let url = fileURL
+        DispatchQueue.global(qos: .utility).async {
+            let envelope = PersistedWorkoutsEnvelope(version: 2, savedAt: Date(), entries: snapshot)
+            do {
+                let data = try JSONEncoder().encode(envelope)
+                try data.write(to: url, options: [.atomic])
+            } catch {
+                #if DEBUG
+                print("Async save error:", error)
+                #endif
+            }
+        }
+    }
+
+    private func loadFromDisk() {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        do {
+            let data = try Data(contentsOf: fileURL)
+            let envelope = try JSONDecoder().decode(PersistedWorkoutsEnvelope.self, from: data)
+            entries = envelope.entries
+        } catch {
+            #if DEBUG
+            print("Load error:", error)
+            #endif
+        }
+    }
+
+    func forceSave() { persistToDisk() }
+    func entry(by id: UUID) -> WorkoutEntry? { entries.first { $0.id == id } }
 }
 
-// MARK: - Suggested “Today” samples (placeholders)
+// =====================================
+// MARK: - Suggested Samples
+// =====================================
 
 private struct SuggestedWorkout: Identifiable {
     let id = UUID()
@@ -118,15 +246,17 @@ private struct SuggestedWorkout: Identifiable {
     var detailLine: String { "\(sets) sets: \(weight) lbs × \(reps) reps" }
 }
 private let todaySuggestions: [SuggestedWorkout] = [
-    .init(exercise: "Back Squat",      muscle: .legs,      weight: 225, reps: 10, sets: 3),
-    .init(exercise: "Barbell Row",     muscle: .back,      weight: 135, reps: 10, sets: 3),
-    .init(exercise: "Bench Press",     muscle: .chest,     weight: 185, reps: 10, sets: 3),
-    .init(exercise: "Cable Crunch",    muscle: .core,      weight: 70,  reps: 15, sets: 3),
-    .init(exercise: "Dumbbell Curl",   muscle: .arms,      weight: 35,  reps: 10, sets: 3),
-    .init(exercise: "Overhead Press",  muscle: .shoulders, weight: 95,  reps: 10, sets: 3)
+    .init(exercise: "Back Squat", muscle: .legs, weight: 225, reps: 10, sets: 3),
+    .init(exercise: "Barbell Row", muscle: .back, weight: 135, reps: 10, sets: 3),
+    .init(exercise: "Bench Press", muscle: .chest, weight: 185, reps: 10, sets: 3),
+    .init(exercise: "Cable Crunch", muscle: .core, weight: 70, reps: 15, sets: 3),
+    .init(exercise: "Dumbbell Curl", muscle: .arms, weight: 35, reps: 10, sets: 3),
+    .init(exercise: "Overhead Press", muscle: .shoulders, weight: 95, reps: 10, sets: 3)
 ]
 
+// =====================================
 // MARK: - Planner item
+// =====================================
 
 struct PlannedItem: Identifiable, Equatable {
     let id = UUID()
@@ -138,7 +268,9 @@ struct PlannedItem: Identifiable, Equatable {
     var notes: String
 }
 
+// =====================================
 // MARK: - Main Screen
+// =====================================
 
 struct WorkoutView: View {
     @StateObject private var viewModel = WorkoutViewModel()
@@ -149,94 +281,75 @@ struct WorkoutView: View {
 
     @State private var selectedDay = Calendar.current.startOfDay(for: Date())
     @State private var editingSet: EditingSet?
+    @State private var editingWorkoutEntry: EditingWorkoutEntry?
 
     private let caloriesFromVolumeFactor: Double = 0.002
     private let caloriesGoal: Int? = nil
 
-    private var cal: Calendar { .current }
-    private var isToday: Bool { cal.isDateInToday(selectedDay) }
-
     private var dayEntries: [WorkoutEntry] {
-        viewModel.entries
-            .filter { cal.isDate($0.date, inSameDayAs: selectedDay) }
-            .sorted { $0.exercise < $1.exercise }
+        viewModel.entries.filter { Calendar.current.isDate($0.date, inSameDayAs: selectedDay) }
     }
     private var plannedSetsTotal: Int { dayEntries.reduce(0) { $0 + $1.plannedSets } }
     private var completedSetsTotal: Int { dayEntries.reduce(0) { $0 + $1.completedSets } }
     private var completedRepsTotal: Int { dayEntries.reduce(0) { $0 + $1.completedReps } }
-    private var caloriesBurned: Int {
-        let vol = dayEntries.reduce(0.0) { $0 + $1.completedVolume }
-        return Int((vol * caloriesFromVolumeFactor).rounded())
-    }
+    private var completedVolume: Double { dayEntries.reduce(0) { $0 + $1.completedVolume } }
+    private var caloriesBurned: Int { Int((completedVolume * caloriesFromVolumeFactor).rounded()) }
     private var completionPct: Double {
         guard plannedSetsTotal > 0 else { return 0 }
-        return min(1.0, Double(completedSetsTotal) / Double(plannedSetsTotal))
+        return min(1, Double(completedSetsTotal) / Double(plannedSetsTotal))
     }
-
-    private var weekStart: Date { startOfWeek(for: selectedDay) }
-    private var weekDays: [Date] { (0..<7).compactMap { Calendar.current.date(byAdding: .day, value: $0, to: weekStart) } }
-    private func entries(on day: Date) -> [WorkoutEntry] {
-        viewModel.entries.filter { Calendar.current.isDate($0.date, inSameDayAs: day) }.sorted { $0.exercise < $1.exercise }
-    }
+    private var isToday: Bool { Calendar.current.isDateInToday(selectedDay) }
 
     var body: some View {
         NavigationView {
             ZStack {
                 AppTheme.gradient.ignoresSafeArea()
-
                 ScrollView {
-                    VStack(spacing: 12) {
-                        TodaySummaryCard(
+                    VStack(spacing: 14) {
+                        WorkoutTodaySummaryCard(
                             isToday: isToday,
+                            calories: caloriesBurned,
+                            caloriesGoal: caloriesGoal,
+                            percentComplete: completionPct,
                             sets: completedSetsTotal,
                             reps: completedRepsTotal,
-                            calories: caloriesBurned,
-                            plannedSets: plannedSetsTotal,
-                            percentComplete: completionPct,
-                            caloriesGoal: caloriesGoal
+                            plannedSets: plannedSetsTotal
+                        )
+                        .padding(.horizontal, 10)
+                        .padding(.top, 10)
+
+                        CenteredDateHeader(
+                            selectedDay: selectedDay,
+                            onPrev: { shiftDay(-1) },
+                            onNext: { shiftDay(1) },
+                            onToday: { selectedDay = Calendar.current.startOfDay(for: Date()) }
                         )
                         .padding(.horizontal, 10)
 
-                        WeekCard(
-                            weekStart: weekStart,
-                            days: weekDays,
-                            selectedDay: selectedDay,
-                            dayEntriesProvider: { day in entries(on: day) },
-                            onSelectDay: { selectedDay = $0 },
-                            onPrevWeek: { shiftWeek(-1) },
-                            onNextWeek: { shiftWeek(1) },
-                            onToggleSet: { entryID, setID in
-                                viewModel.toggleSet(entryID: entryID, setID: setID)
-                            },
-                            onEditSet: { entryID, set in
-                                editingSet = EditingSet(entryID: entryID, set: set)
-                            }
+                        TodayWorkoutsCard(
+                            isToday: isToday,
+                            entries: dayEntries,
+                            onToggleWorkout: { viewModel.toggleEntryCompletion(entryID: $0) },
+                            onEditWorkout: { entry in editingWorkoutEntry = EditingWorkoutEntry(entry: entry) },
+                            onToggleSet: { entryID, setID in viewModel.toggleSet(entryID: entryID, setID: setID) },
+                            onEditSet: { entryID, set in editingSet = EditingSet(entryID: entryID, set: set) }
                         )
                         .padding(.horizontal, 10)
+                        .padding(.bottom, 40)
                     }
-                    .padding(.top, 8)
                 }
             }
             .navigationTitle("Workouts")
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button {
-                        showWeekCalendar = true
-                    } label: {
-                        Image(systemName: "calendar")
-                            .font(.title2)
-                            .padding(.trailing, 2)
+                    Button { showWeekCalendar = true } label: {
+                        Image(systemName: "calendar").font(.title2)
                     }
-                    .accessibilityLabel("Open weekly calendar")
                 }
                 ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button {
-                        showPlanner = true
-                    } label: {
-                        Image(systemName: "plus.circle")
-                            .font(.title2)
+                    Button { showPlanner = true } label: {
+                        Image(systemName: "plus.circle").font(.title2)
                     }
-                    .accessibilityLabel("Plan workouts")
                     AccountButton { showAccount = true }
                 }
             }
@@ -247,7 +360,6 @@ struct WorkoutView: View {
                     preload: entriesForDay(selectedDay),
                     onSave: { date, items in
                         let base = Calendar.current.startOfDay(for: date)
-                        // Assign sequential times starting 8 AM for calendar view usefulness
                         for (idx, item) in items.enumerated() {
                             let start = Calendar.current.date(bySettingHour: 8 + idx, minute: 30, second: 0, of: base) ?? base
                             let newEntry = WorkoutEntry(
@@ -256,8 +368,7 @@ struct WorkoutView: View {
                                 muscle: item.muscle,
                                 weight: Double(item.weight) ?? 0,
                                 reps: Int(item.reps) ?? 0,
-                                sets: Int(item.sets) ?? 0,
-                                notes: item.notes.isEmpty ? nil : item.notes
+                                sets: Int(item.sets) ?? 0
                             )
                             viewModel.add(newEntry)
                         }
@@ -270,390 +381,827 @@ struct WorkoutView: View {
                 EditSetSheet(
                     set: payload.set,
                     onSave: { newWeight, newReps in
-                        viewModel.updateSet(entryID: payload.entryID, setID: payload.set.id, weight: newWeight, reps: newReps)
+                        viewModel.updateSet(entryID: payload.entryID,
+                                            setID: payload.set.id,
+                                            weight: newWeight,
+                                            reps: newReps)
                     }
                 )
             }
+            .sheet(item: $editingWorkoutEntry) { payload in
+                if let liveEntry = viewModel.entry(by: payload.entry.id) {
+                    EditWorkoutSetsSheet(
+                        entry: liveEntry,
+                        onSave: { exercise, muscle, updatedSets in
+                            viewModel.updateEntrySets(entryID: liveEntry.id,
+                                                       exercise: exercise,
+                                                       muscle: muscle,
+                                                       sets: updatedSets)
+                        }
+                    )
+                } else {
+                    Text("Entry not found").padding()
+                }
+            }
             .fullScreenCover(isPresented: $showWeekCalendar) {
-                WeekScheduleView(
-                    isPresented: $showWeekCalendar,
-                    allEntries: viewModel.entries,
-                    onAdd: { showPlanner = true }
-                )
+                SimplifiedWeekCalendarView(isPresented: $showWeekCalendar)
+                    .environmentObject(viewModel)
             }
         }
     }
 
-    private func startOfWeek(for date: Date) -> Date {
-        var cal = Calendar.current
-        cal.firstWeekday = 1
-        let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
-        return cal.date(from: comps) ?? Calendar.current.startOfDay(for: date)
-    }
-    private func shiftWeek(_ delta: Int) {
-        if let d = Calendar.current.date(byAdding: .weekOfYear, value: delta, to: weekStart) {
-            selectedDay = d
+    private func shiftDay(_ delta: Int) {
+        if let d = Calendar.current.date(byAdding: .day, value: delta, to: selectedDay) {
+            selectedDay = Calendar.current.startOfDay(for: d)
             UIImpactFeedbackGenerator(style: .soft).impactOccurred()
         }
     }
 
     private func entriesForDay(_ date: Date) -> [PlannedItem] {
-        let start = Calendar.current.startOfDay(for: date)
+        let dayStart = Calendar.current.startOfDay(for: date)
         return viewModel.entries
-            .filter { Calendar.current.isDate($0.date, inSameDayAs: start) }
-            .map { e in
-                PlannedItem(exercise: e.exercise,
-                            muscle: e.muscle,
-                            weight: e.setsDetail.first.map { String(Int($0.weight)) } ?? "0",
-                            reps: e.setsDetail.first.map { String($0.reps) } ?? "0",
-                            sets: String(e.setsDetail.count),
+            .filter { Calendar.current.isDate($0.date, inSameDayAs: dayStart) }
+            .map {
+                PlannedItem(exercise: $0.exercise,
+                            muscle: $0.muscle,
+                            weight: $0.setsDetail.first.map { String(Int($0.weight)) } ?? "0",
+                            reps: $0.setsDetail.first.map { String($0.reps) } ?? "0",
+                            sets: String($0.setsDetail.count),
                             notes: "")
             }
     }
 }
 
-// MARK: - Editing payload
+// =====================================
+// MARK: - Centered Date Header
+// =====================================
 
-private struct EditingSet: Identifiable {
-    let entryID: UUID
-    var set: WorkoutSet
-    var id: UUID { `set`.id }
-}
-
-// MARK: - Progress Rings + Summary Card
-
-private struct ProgressRing: View {
-    var progress: Double
-    var lineWidth: CGFloat = 8
-    var body: some View {
-        ZStack {
-            Circle().stroke(Color.white.opacity(0.25), lineWidth: lineWidth)
-            Circle()
-                .trim(from: 0, to: progress)
-                .stroke(Color.white, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-            Text("\(Int(progress * 100))%").font(.footnote).bold().foregroundColor(.white)
-        }
-    }
-}
-
-private struct MiniStatRing: View {
-    var title: String
-    var valueText: String
-    var progress: Double
-    var body: some View {
-        VStack(spacing: 6) {
-            ZStack {
-                Circle().stroke(Color.white.opacity(0.25), lineWidth: 5).frame(width: 28, height: 28)
-                Circle()
-                    .trim(from: 0, to: progress)
-                    .stroke(Color.white, style: StrokeStyle(lineWidth: 5, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: 28, height: 28)
-            }
-            Text(title).font(.caption2).foregroundColor(.white.opacity(0.9))
-            Text(valueText).font(.subheadline).bold().foregroundColor(.white)
-        }.frame(minWidth: 72)
-    }
-}
-
-private struct TodaySummaryCard: View {
-    let isToday: Bool
-    let sets: Int
-    let reps: Int
-    let calories: Int
-    let plannedSets: Int
-    let percentComplete: Double
-    let caloriesGoal: Int?
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 12) {
-                ProgressRing(progress: percentComplete, lineWidth: 7)
-                    .frame(width: 36, height: 36)
-                    .padding(8)
-                    .background(.ultraThinMaterial, in: Circle())
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(isToday ? "Today" : "Selected Day")
-                        .font(.headline)
-                        .foregroundColor(.white)
-                    HStack(spacing: 4) {
-                        Text("Calories:").font(.subheadline).foregroundColor(.white.opacity(0.9))
-                        if let goal = caloriesGoal {
-                            Text("\(calories) / \(goal)").font(.subheadline).bold().foregroundColor(.white)
-                        } else {
-                            Text("\(calories)").font(.subheadline).bold().foregroundColor(.white)
-                        }
-                    }
-                }
-                Spacer()
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text("\(calories)").font(.title3).fontWeight(.bold).foregroundColor(.black)
-                    Text("kcal burned").font(.footnote).foregroundColor(.black.opacity(0.7))
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.85)))
-            }
-            HStack(spacing: 18) {
-                MiniStatRing(title: "Sets", valueText: "\(sets)",
-                             progress: plannedSets == 0 ? 0 : min(1, Double(sets) / Double(max(plannedSets, 1))))
-                MiniStatRing(title: "Reps", valueText: "\(reps)", progress: reps == 0 ? 0.05 : 0.35)
-                MiniStatRing(title: "kcal", valueText: "\(calories)",
-                             progress: caloriesGoal.map { min(1, Double(calories) / Double(max($0, 1))) } ?? (calories == 0 ? 0.05 : 0.35))
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 16).fill(.thinMaterial))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.black.opacity(0.06), lineWidth: 1))
-        .shadow(color: .black.opacity(0.08), radius: 10, x: 0, y: 4)
-    }
-}
-
-// MARK: - Week Card (compact week summary)
-
-private struct WeekCard: View {
-    let weekStart: Date
-    let days: [Date]
+private struct CenteredDateHeader: View {
     let selectedDay: Date
-    let dayEntriesProvider: (Date) -> [WorkoutEntry]
-    let onSelectDay: (Date) -> Void
-    let onPrevWeek: () -> Void
-    let onNextWeek: () -> Void
-    let onToggleSet: (UUID, UUID) -> Void
-    let onEditSet: (UUID, WorkoutSet) -> Void
+    let onPrev: () -> Void
+    let onNext: () -> Void
+    let onToday: () -> Void
 
-    private static let headerDF: DateFormatter = {
-        let f = DateFormatter(); f.dateFormat = "MMM d"; return f
+    private static let df: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "EEEE, MMM d"; return f
     }()
 
     var body: some View {
-        VStack(spacing: 8) {
-            HeaderRow(
-                start: weekStart,
-                end: days.last ?? weekStart,
-                onPrev: onPrevWeek,
-                onNext: onNextWeek
-            )
-
-            Rectangle().fill(Color.black.opacity(0.22)).frame(height: 1)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(alignment: .top, spacing: 10) {
-                    ForEach(days, id: \.self) { day in
-                        DayColumn(
-                            day: day,
-                            isSelected: Calendar.current.isDate(day, inSameDayAs: selectedDay),
-                            entries: dayEntriesProvider(day),
-                            onTapDay: { onSelectDay(day) },
-                            onToggleSet: { entryID, setID in onToggleSet(entryID, setID) },
-                            onEditSet: { entryID, set in onEditSet(entryID, set) }
-                        )
-                        .frame(width: 160)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+        HStack(spacing: 12) {
+            Button(action: onPrev) {
+                Image(systemName: "chevron.left.circle.fill")
+                    .font(.title2)
+                    .foregroundColor(.white)
             }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 16).fill(.thinMaterial))
-        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.black.opacity(0.06), lineWidth: 1))
-        .shadow(color: .black.opacity(0.08), radius: 10, x: 0, y: 4)
-        .contentShape(RoundedRectangle(cornerRadius: 16))
-        .gesture(
-            DragGesture(minimumDistance: 20)
-                .onEnded { v in
-                    if v.translation.width < -44 { onNextWeek() }
-                    if v.translation.width >  44 { onPrevWeek() }
-                }
-        )
-    }
-
-    private struct HeaderRow: View {
-        let start: Date
-        let end: Date
-        let onPrev: () -> Void
-        let onNext: () -> Void
-
-        var body: some View {
-            HStack {
-                Button(action: onPrev) {
-                    Image(systemName: "chevron.left.circle.fill").font(.title2).foregroundColor(.blue)
-                }.buttonStyle(.plain)
-
-                Text("\(WeekCard.headerDF.string(from: start)) – \(WeekCard.headerDF.string(from: end))")
+            Spacer()
+            VStack(spacing: 4) {
+                Text(Self.df.string(from: selectedDay))
                     .font(.headline).fontWeight(.semibold)
-
-                Button(action: onNext) {
-                    Image(systemName: "chevron.right.circle.fill").font(.title2).foregroundColor(.blue)
-                }.buttonStyle(.plain)
-
-                Spacer()
+                Button("Today", action: onToday)
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 12).padding(.vertical, 4)
+                    .background(Color.white.opacity(0.18), in: Capsule())
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 6)
+            .foregroundColor(.white)
+            Spacer()
+            Button(action: onNext) {
+                Image(systemName: "chevron.right.circle.fill")
+                    .font(.title2)
+                    .foregroundColor(.white)
+            }
         }
     }
+}
 
-    private struct DayColumn: View {
-        let day: Date
-        let isSelected: Bool
-        let entries: [WorkoutEntry]
-        let onTapDay: () -> Void
-        let onToggleSet: (UUID, UUID) -> Void
-        let onEditSet: (UUID, WorkoutSet) -> Void
+// =====================================
+// MARK: - Today's Workouts Card
+// =====================================
 
-        private static let headDF: DateFormatter = {
-            let f = DateFormatter(); f.dateFormat = "EEE d"; return f
-        }()
+private struct TodayWorkoutsCard: View {
+    let isToday: Bool
+    let entries: [WorkoutEntry]
+    let onToggleWorkout: (UUID) -> Void
+    let onEditWorkout: (WorkoutEntry) -> Void
+    let onToggleSet: (UUID, UUID) -> Void
+    let onEditSet: (UUID, WorkoutSet) -> Void
 
-        var body: some View {
-            VStack(spacing: 8) {
-                Text(Self.headDF.string(from: day))
-                    .font(.subheadline).bold()
-                    .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(Capsule().fill(isSelected ? Color.blue.opacity(0.22) : Color.white.opacity(0.9)))
-                    .overlay(Capsule().stroke(isSelected ? Color.blue.opacity(0.6) : Color.black.opacity(0.08), lineWidth: 1))
-                    .onTapGesture { onTapDay() }
-
-                if entries.isEmpty {
-                    EmptyDayPlaceholder(isToday: Calendar.current.isDateInToday(day))
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Today's Workouts").font(.headline)
+            if entries.isEmpty {
+                if isToday {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("No workouts yet – suggestions:")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                        ForEach(todaySuggestions) { s in
+                            HStack(spacing: 10) {
+                                Image(systemName: s.muscle.icon)
+                                    .foregroundColor(s.muscle.tint)
+                                    .padding(8)
+                                    .background(s.muscle.tint.opacity(0.14), in: Circle())
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(s.exercise).font(.callout).fontWeight(.semibold)
+                                    Text(s.detailLine).font(.caption).foregroundColor(.secondary)
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
                 } else {
-                    VStack(spacing: 8) {
-                        ForEach(entries) { e in
-                            EntryCard(entry: e,
-                                      onToggleSet: { onToggleSet(e.id, $0) },
-                                      onEditSet: { onEditSet(e.id, $0) })
+                    Text("No workouts for this day.")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                }
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(entries) { entry in
+                        WorkoutRow(
+                            entry: entry,
+                            onToggleWorkout: { onToggleWorkout(entry.id) },
+                            onEditWorkout: { onEditWorkout(entry) },
+                            onToggleSet: { setID in onToggleSet(entry.id, setID) },
+                            onTapSetForEdit: { set in onEditSet(entry.id, set) }
+                        )
+                        if entry.id != entries.last?.id {
+                            Divider()
+                                .background(Color.black.opacity(0.18))
+                                .padding(.top, 10)
+                                .padding(.bottom, 14)
+                                .padding(.leading, 56)
                         }
                     }
                 }
             }
         }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 18).fill(.thinMaterial))
+        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.black.opacity(0.06), lineWidth: 1))
     }
 
-    private struct EmptyDayPlaceholder: View {
-        let isToday: Bool
+    private struct WorkoutRow: View {
+        let entry: WorkoutEntry
+        let onToggleWorkout: () -> Void
+        let onEditWorkout: () -> Void
+        let onToggleSet: (UUID) -> Void
+        let onTapSetForEdit: (WorkoutSet) -> Void
+        @State private var expanded = false
+
         var body: some View {
-            if isToday {
-                VStack(spacing: 8) {
-                    ForEach(todaySuggestions) { s in
-                        WorkoutRowLine(name: s.exercise, muscle: s.muscle, detail: s.detailLine)
-                            .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.92)))
-                            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.06), lineWidth: 1))
+            VStack(spacing: 10) {
+                HStack(alignment: .top, spacing: 12) {
+                    Image(systemName: entry.muscle.icon)
+                        .foregroundColor(entry.muscle.tint)
+                        .padding(8)
+                        .background(entry.muscle.tint.opacity(0.15), in: Circle())
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(entry.exercise)
+                            .font(.system(size: 16, weight: .semibold))
+                        Text(entry.detailLine)
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        Text("\(entry.completedSets)/\(entry.plannedSets) sets")
+                            .font(.caption2)
+                            .foregroundColor(entry.isCompleted ? .green : .secondary)
+                    }
+
+                    Button { withAnimation { expanded.toggle() } } label: {
+                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(6)
+                            .background(Color.white.opacity(0.35), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: onEditWorkout) {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 15, weight: .semibold))
+                            .padding(8)
+                            .background(Color.white.opacity(0.35), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 4)
+
+                    Button(action: onToggleWorkout) {
+                        Image(systemName: entry.isCompleted ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 30, weight: .semibold))
+                            .foregroundColor(entry.isCompleted ? .green : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                if expanded {
+                    VStack(spacing: 8) {
+                        ForEach(entry.setsDetail) { set in
+                            SetRow(set: set,
+                                   onToggle: { onToggleSet(set.id) },
+                                   onTapForEdit: { onTapSetForEdit(set) })
+                        }
+                    }
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            }
+        }
+
+        private struct SetRow: View {
+            let set: WorkoutSet
+            let onToggle: () -> Void
+            let onTapForEdit: () -> Void
+            var body: some View {
+                HStack(spacing: 12) {
+                    Text("\(Int(set.weight)) lbs × \(set.reps)")
+                        .font(.caption)
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                        .onLongPressGesture(perform: onTapForEdit) // long press to edit
+                    Spacer()
+                    Button(action: onToggle) {
+                        Image(systemName: set.isCompleted ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 22, weight: .bold))
+                            .foregroundColor(set.isCompleted ? .green : .secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.06), lineWidth: 1))
+            }
+        }
+    }
+}
+
+// =====================================
+// MARK: - Summary Card
+// =====================================
+
+private struct WorkoutTodaySummaryCard: View {
+    let isToday: Bool
+    let calories: Int
+    let caloriesGoal: Int?
+    let percentComplete: Double
+    let sets: Int
+    let reps: Int
+    let plannedSets: Int
+
+    private var setsProgress: Double { plannedSets == 0 ? 0 : min(1, Double(sets)/Double(plannedSets)) }
+    private var repsProgress: Double { setsProgress * 0.9 }
+    private var caloriesProgress: Double {
+        if let goal = caloriesGoal, goal > 0 { return min(1, Double(calories)/Double(goal)) }
+        return calories == 0 ? 0 : 0.4
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 16) {
+                LargeRing(progress: percentComplete)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(isToday ? "Today" : "Selected Day")
+                        .font(.headline).foregroundColor(.black)
+                    if let goal = caloriesGoal {
+                        Text("Calories: \(calories) / \(goal)")
+                            .font(.subheadline).foregroundColor(.black.opacity(0.6))
+                    } else {
+                        Text("Calories: \(calories)")
+                            .font(.subheadline).foregroundColor(.black.opacity(0.6))
                     }
                 }
-            } else {
-                Text("No workouts").font(.footnote).foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 6)
+                Spacer()
+            }
+            HStack {
+                StatCluster(title: "Sets", value: sets, progress: setsProgress, color: .red)
+                Spacer()
+                StatCluster(title: "Reps", value: reps, progress: repsProgress, color: .blue)
+                Spacer()
+                StatCluster(title: "kcal", value: calories, progress: caloriesProgress, color: .purple)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 16).fill(.thinMaterial))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.black.opacity(0.06), lineWidth: 1))
+        .shadow(color: .black.opacity(0.08), radius: 10, x: 0, y: 4)
+    }
+
+    private struct StatCluster: View {
+        let title: String; let value: Int; let progress: Double; let color: Color
+        var body: some View {
+            HStack(spacing: 6) {
+                SmallRing(progress: progress, color: color)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.caption).foregroundColor(.black.opacity(0.7))
+                    Text("\(value)").font(.title3).fontWeight(.bold).foregroundColor(.black)
+                }
             }
         }
     }
-
-    private struct EntryCard: View {
-        let entry: WorkoutEntry
-        let onToggleSet: (UUID) -> Void
-        let onEditSet: (WorkoutSet) -> Void
-
+    private struct LargeRing: View {
+        let progress: Double
+        var lineWidth: CGFloat = 8
         var body: some View {
-            VStack(spacing: 8) {
-                WorkoutRowLine(name: entry.exercise, muscle: entry.muscle, detail: entry.detailLine)
-                SetsList(sets: entry.setsDetail, onToggleSet: onToggleSet, onEditSet: onEditSet)
-                    .padding(.horizontal, 10).padding(.bottom, 8)
+            ZStack {
+                Circle().stroke(Color.white.opacity(0.25), lineWidth: lineWidth)
+                Circle()
+                    .trim(from: 0, to: progress)
+                    .stroke(Color.white, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                Text("\(Int(progress * 100))%").font(.footnote).bold().foregroundColor(.white)
             }
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.92)))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.06), lineWidth: 1))
+            .frame(width: 52, height: 52)
+            .padding(4)
+            .background(.ultraThinMaterial, in: Circle())
         }
     }
-
-    private struct SetsList: View {
-        let sets: [WorkoutSet]
-        let onToggleSet: (UUID) -> Void
-        let onEditSet: (WorkoutSet) -> Void
-
+    private struct SmallRing: View {
+        let progress: Double; let color: Color
         var body: some View {
-            VStack(spacing: 6) {
-                ForEach(sets) { set in
-                    SetRow(set: set,
-                           onToggle: { onToggleSet(set.id) },
-                           onEdit: { onEditSet(set) })
+            ZStack {
+                Circle().stroke(color.opacity(0.25), lineWidth: 6)
+                Circle()
+                    .trim(from: 0, to: progress)
+                    .stroke(color, style: StrokeStyle(lineWidth: 6, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+            }
+            .frame(width: 34, height: 34)
+        }
+    }
+}
+
+// =====================================
+// MARK: - Individual Set Edit Sheet
+// =====================================
+
+private struct EditSetSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var weightStr: String
+    @State private var repsStr: String
+    let onSave: (Double, Int) -> Void
+
+    init(set: WorkoutSet, onSave: @escaping (Double, Int) -> Void) {
+        _weightStr = State(initialValue: String(Int(set.weight)))
+        _repsStr = State(initialValue: String(set.reps))
+        self.onSave = onSave
+    }
+    var body: some View {
+        NavigationView {
+            Form {
+                TextField("Weight", text: $weightStr).keyboardType(.decimalPad)
+                TextField("Reps", text: $repsStr).keyboardType(.numberPad)
+            }
+            .navigationTitle("Edit Set")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        if let w = Double(weightStr), let r = Int(repsStr) { onSave(w, r); dismiss() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// =====================================
+// MARK: - Workout Sets Editor
+// =====================================
+
+private struct EditWorkoutSetsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    let entry: WorkoutEntry
+    let onSave: (String, MuscleGroup, [WorkoutSet]) -> Void
+
+    @State private var exercise: String
+    @State private var muscle: MuscleGroup
+    @State private var editableSets: [EditableSet]
+
+    init(entry: WorkoutEntry, onSave: @escaping (String, MuscleGroup, [WorkoutSet]) -> Void) {
+        self.entry = entry
+        self.onSave = onSave
+        _exercise = State(initialValue: entry.exercise)
+        _muscle = State(initialValue: entry.muscle)
+        _editableSets = State(initialValue: entry.setsDetail.enumerated().map { idx, set in
+            EditableSet(originalID: set.id,
+                        label: "Set \(idx+1)",
+                        weight: String(format: "%.0f", set.weight),
+                        reps: String(set.reps),
+                        completed: set.isCompleted)
+        })
+    }
+
+    private struct EditableSet: Identifiable, Equatable {
+        let id = UUID()
+        let originalID: UUID
+        var label: String
+        var weight: String
+        var reps: String
+        var completed: Bool
+    }
+
+    private var canSave: Bool {
+        !exercise.trimmingCharacters(in: .whitespaces).isEmpty &&
+        editableSets.allSatisfy { Double($0.weight) != nil && Int($0.reps) != nil }
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("Workout")) {
+                    TextField("Exercise", text: $exercise)
+                    Picker("Muscle", selection: $muscle) {
+                        ForEach(MuscleGroup.allCases) { g in
+                            Text(g.title).tag(g)
+                        }
+                    }
+                }
+                Section(header: Text("Sets")) {
+                    ForEach($editableSets) { $set in
+                        HStack {
+                            Text(set.label)
+                                .font(.subheadline)
+                                .frame(width: 58, alignment: .leading)
+                            TextField("Weight", text: $set.weight)
+                                .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 70)
+                            Text("lbs").foregroundColor(.secondary)
+                            Text("×").foregroundColor(.secondary)
+                            TextField("Reps", text: $set.reps)
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.trailing)
+                                .frame(width: 50)
+                            Spacer()
+                            Button {
+                                set.completed.toggle()
+                            } label: {
+                                Image(systemName: set.completed ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(set.completed ? .green : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .onDelete(perform: deleteSets)
+
+                    Button {
+                        addSet()
+                    } label: {
+                        Label("Add Set", systemImage: "plus.circle.fill")
+                    }
+                }
+            }
+            .navigationTitle("Edit Workout")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        guard canSave else { return }
+                        let mapped = editableSets.map {
+                            WorkoutSet(id: $0.originalID,
+                                       weight: Double($0.weight) ?? 0,
+                                       reps: Int($0.reps) ?? 0,
+                                       isCompleted: $0.completed)
+                        }
+                        onSave(exercise, muscle, mapped)
+                        dismiss()
+                    }.disabled(!canSave)
                 }
             }
         }
     }
 
-    private struct SetRow: View {
-        let set: WorkoutSet
-        let onToggle: () -> Void
-        let onEdit: () -> Void
+    private func addSet() {
+        let nextNumber = editableSets.count + 1
+        let last = editableSets.last
+        editableSets.append(
+            EditableSet(originalID: UUID(),
+                        label: "Set \(nextNumber)",
+                        weight: last?.weight ?? "0",
+                        reps: last?.reps ?? "0",
+                        completed: false)
+        )
+    }
+
+    private func deleteSets(at offsets: IndexSet) {
+        editableSets.remove(atOffsets: offsets)
+        for (idx, _) in editableSets.enumerated() {
+            editableSets[idx].label = "Set \(idx+1)"
+        }
+    }
+}
+
+// =====================================
+// MARK: - Calendar (Week) REFINED
+// =====================================
+
+private struct SimplifiedWeekCalendarView: View {
+    @EnvironmentObject var viewModel: WorkoutViewModel
+    @Binding var isPresented: Bool
+
+    @State private var anchorDate: Date = Date()
+    @State private var selectedDay: Date = Calendar.current.startOfDay(for: Date())
+    @State private var showQuickAdd = false
+
+    private var calendar: Calendar { Calendar.current }
+    private var weekStart: Date {
+        calendar.dateInterval(of: .weekOfYear, for: anchorDate)?.start ?? calendar.startOfDay(for: anchorDate)
+    }
+    private var weekDays: [Date] {
+        (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: weekStart) }
+    }
+    private var weekRangeTitle: String {
+        guard let first = weekDays.first, let last = weekDays.last else { return "" }
+        let sameMonth = calendar.component(.month, from: first) == calendar.component(.month, from: last)
+        let df1 = DateFormatter(); df1.dateFormat = "MMM d"
+        let dfD = DateFormatter(); dfD.dateFormat = "d"
+        let year = calendar.component(.year, from: first)
+        return sameMonth
+            ? "\(df1.string(from: first)) – \(dfD.string(from: last)) \(year)"
+            : "\(df1.string(from: first)) – \(df1.string(from: last)) \(year)"
+    }
+
+    private func entries(for day: Date) -> [WorkoutEntry] {
+        viewModel.entries
+            .filter { calendar.isDate($0.date, inSameDayAs: day) }
+            .sorted { $0.date < $1.date }
+    }
+
+    private func shiftWeek(_ delta: Int) {
+        if let new = calendar.date(byAdding: .weekOfYear, value: delta, to: anchorDate) {
+            anchorDate = new
+            selectedDay = calendar.startOfDay(for: new)
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            AppTheme.gradient.ignoresSafeArea()
+            VStack(spacing: 0) {
+                header
+                Divider().overlay(Color.white.opacity(0.18))
+                dayHeaders
+                Divider().overlay(Color.white.opacity(0.12))
+                dayColumns
+            }
+        }
+        .sheet(isPresented: $showQuickAdd) {
+            QuickAddWorkoutSheet(weekDays: weekDays, selectedDay: selectedDay) { day, exercise, muscle, weight, reps, sets in
+                let baseDay = calendar.startOfDay(for: day)
+                let existing = entries(for: baseDay).count
+                let start = calendar.date(bySettingHour: defaultQuickAddStartHour + existing, minute: 0, second: 0, of: baseDay) ?? baseDay
+                let entry = WorkoutEntry(date: start,
+                                         exercise: exercise,
+                                         muscle: muscle,
+                                         weight: weight,
+                                         reps: reps,
+                                         sets: sets)
+                viewModel.append(entry)
+            }
+        }
+    }
+
+    // Header
+    private var header: some View {
+        HStack(spacing: 12) {
+            Button("Today") {
+                withAnimation {
+                    anchorDate = Date()
+                    selectedDay = calendar.startOfDay(for: Date())
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .padding(.horizontal, 14).padding(.vertical, 6)
+            .background(Color.white.opacity(0.15), in: Capsule())
+
+            HStack(spacing: 0) {
+                Button { shiftWeek(-1) } label: {
+                    Image(systemName: "chevron.left")
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                }
+                Button { shiftWeek(1) } label: {
+                    Image(systemName: "chevron.right")
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                }
+            }
+            .background(.ultraThinMaterial, in: Capsule())
+            .font(.subheadline.weight(.semibold))
+
+            Text(weekRangeTitle)
+                .font(.headline)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+
+            Spacer()
+
+            Button { showQuickAdd = true } label: {
+                Image(systemName: "plus.circle.fill").font(.title2)
+            }
+            .padding(.trailing, 4)
+
+            Button { isPresented = false } label: {
+                Image(systemName: "xmark.circle.fill").font(.title2)
+            }
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.thinMaterial)
+    }
+
+    // Day headers
+    private var dayHeaders: some View {
+        HStack(spacing: 4) {
+            ForEach(weekDays, id: \.self) { day in
+                let isToday = calendar.isDateInToday(day)
+                let isSelected = calendar.isDate(day, inSameDayAs: selectedDay)
+                VStack(spacing: 4) {
+                    Text(weekdayFormatter.string(from: day).uppercased())
+                        .font(.caption2)
+                        .foregroundColor(.white.opacity(0.75))
+                    Text(dayNumberFormatter.string(from: day))
+                        .font(.system(size: 18, weight: .semibold))
+                        .padding(6)
+                        .background(
+                            Circle().fill(
+                                isSelected ? Color.red
+                                : (isToday ? Color.white.opacity(0.18) : Color.clear)
+                            )
+                        )
+                        .foregroundColor(.white)
+                }
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    withAnimation { selectedDay = calendar.startOfDay(for: day) }
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+    }
+
+    // Columns
+    private var dayColumns: some View {
+        GeometryReader { geo in
+            let columnWidth = (geo.size.width - 8 - CGFloat(6 * 4)) / 7
+            ScrollView {
+                HStack(alignment: .top, spacing: 4) {
+                    ForEach(weekDays, id: \.self) { day in
+                        let dayEntries = entries(for: day)
+                        VStack(alignment: .leading, spacing: 8) {
+                            if dayEntries.isEmpty {
+                                Text("No workouts")
+                                    .font(.caption2)
+                                    .foregroundColor(.white.opacity(0.55))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.vertical, 2)
+                            } else {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(dayEntries) { entry in
+                                        SimplifiedEventCard(entry: entry)
+                                    }
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(6)
+                        .frame(width: columnWidth, alignment: .topLeading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12)
+                                .fill(calendar.isDate(day, inSameDayAs: selectedDay)
+                                      ? Color.white.opacity(0.16)
+                                      : Color.white.opacity(0.07))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12)
+                                .stroke(Color.white.opacity(calendar.isDate(day, inSameDayAs: selectedDay) ? 0.35 : 0.12), lineWidth: 1)
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture { withAnimation { selectedDay = day } }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.top, 4)
+                .padding(.bottom, 24)
+            }
+        }
+    }
+
+    private var weekdayFormatter: DateFormatter { let f = DateFormatter(); f.dateFormat = "EEE"; return f }
+    private var dayNumberFormatter: DateFormatter { let f = DateFormatter(); f.dateFormat = "d"; return f }
+
+    private struct SimplifiedEventCard: View {
+        let entry: WorkoutEntry
 
         var body: some View {
-            HStack(spacing: 10) {
-                Button(action: onToggle) {
-                    Image(systemName: set.isCompleted ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundColor(set.isCompleted ? .green : .secondary)
-                }.buttonStyle(.plain)
-
-                Text("\(Int(set.weight)) lbs × \(set.reps)")
-                    .font(.caption)
-                    .foregroundColor(.primary)
-                Spacer()
-                Button(action: onEdit) {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 12, weight: .semibold))
-                        .padding(6)
-                        .background(.ultraThinMaterial, in: Circle())
-                }.buttonStyle(.plain)
-            }
-            .padding(.horizontal, 10).padding(.vertical, 6)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.white))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.black.opacity(0.06), lineWidth: 1))
-        }
-    }
-}
-
-// MARK: - Reusable rows
-
-private struct WorkoutRowLine: View {
-    let name: String
-    let muscle: MuscleGroup
-    let detail: String
-    var body: some View {
-        HStack(alignment: .center, spacing: 12) {
-            Image(systemName: muscle.icon)
-                .foregroundColor(muscle.tint)
-                .padding(8)
-                .background(muscle.tint.opacity(0.12), in: Circle())
             VStack(alignment: .leading, spacing: 4) {
-                Text(name).font(.system(size: 17, weight: .semibold)).foregroundColor(.primary).lineLimit(1)
-                Text(detail).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: entry.muscle.icon)
+                        .font(.system(size: 13))
+                        .foregroundColor(entry.muscle.tint)
+                        .frame(width: 18, height: 18)
+                        .background(entry.muscle.tint.opacity(0.18), in: Circle())
+
+                    Text(entry.exercise)
+                        .font(.caption.bold())
+                        .foregroundColor(.white)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text("\(entry.plannedSets) set\(entry.plannedSets == 1 ? "" : "s")")
+                    .font(.caption2)
+                    .foregroundColor(.white.opacity(0.85))
             }
-            Spacer()
+            .padding(8)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(entry.muscle.tint.opacity(0.35))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(entry.muscle.tint.opacity(0.75), lineWidth: 1)
+            )
+            .shadow(color: entry.muscle.tint.opacity(0.45), radius: 2, x: 0, y: 1)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
     }
 }
 
+// =====================================
+// MARK: - Quick Add Sheet
+// =====================================
+
+private struct QuickAddWorkoutSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let weekDays: [Date]
+    @State var selectedDay: Date
+    @State private var exercise = ""
+    @State private var muscle: MuscleGroup = .chest
+    @State private var weight = ""
+    @State private var reps = ""
+    @State private var sets = ""
+    let onAdd: (Date, String, MuscleGroup, Double, Int, Int) -> Void
+
+    private var canSave: Bool {
+        !exercise.trimmingCharacters(in: .whitespaces).isEmpty &&
+        Double(weight) != nil &&
+        Int(reps) != nil &&
+        Int(sets) != nil
+    }
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("Day")) {
+                    Picker("Select Day", selection: $selectedDay) {
+                        ForEach(weekDays, id: \.self) { d in Text(dayFormatter.string(from: d)).tag(d) }
+                    }
+                }
+                Section(header: Text("Workout")) {
+                    TextField("Exercise", text: $exercise)
+                    Picker("Muscle", selection: $muscle) {
+                        ForEach(MuscleGroup.allCases) { g in Text(g.title).tag(g) }
+                    }
+                    TextField("Weight (lbs)", text: $weight).keyboardType(.decimalPad)
+                    TextField("Reps", text: $reps).keyboardType(.numberPad)
+                    TextField("Sets", text: $sets).keyboardType(.numberPad)
+                }
+            }
+            .navigationTitle("Add Workout")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        guard let w = Double(weight),
+                              let r = Int(reps),
+                              let s = Int(sets) else { return }
+                        onAdd(selectedDay, exercise, muscle, w, r, s)
+                        dismiss()
+                    }.disabled(!canSave)
+                }
+            }
+        }
+    }
+
+    private var dayFormatter: DateFormatter {
+        let f = DateFormatter(); f.dateFormat = "EEE MMM d"; return f
+    }
+}
+
+// =====================================
 // MARK: - Planner Sheet
+// =====================================
 
 private struct WorkoutPlannerSheet: View {
     @Environment(\.dismiss) private var dismiss
-
     @State private var selectedDate: Date
     @State private var items: [PlannedItem] = []
-
     @State private var exercise = ""
     @State private var muscle: MuscleGroup = .chest
     @State private var weight = ""
     @State private var reps = ""
     @State private var sets = ""
     @State private var notes = ""
-
     let onSave: (Date, [PlannedItem]) -> Void
     private let preloadItems: [PlannedItem]
 
@@ -665,25 +1213,50 @@ private struct WorkoutPlannerSheet: View {
 
     private var weekStart: Date { startOfWeek(for: selectedDate) }
     private var weekDays: [Date] { (0..<7).compactMap { Calendar.current.date(byAdding: .day, value: $0, to: weekStart) } }
-    private func shiftWeek(_ delta: Int) {
-        if let d = Calendar.current.date(byAdding: .weekOfYear, value: delta, to: weekStart) { selectedDate = d }
-    }
     private func startOfWeek(for date: Date) -> Date {
         var cal = Calendar.current; cal.firstWeekday = 1
         let comps = cal.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
-        return cal.date(from: comps) ?? Calendar.current.startOfDay(for: date)
+        return cal.date(from: comps) ?? date
+    }
+    private func shiftWeek(_ delta: Int) {
+        if let d = Calendar.current.date(byAdding: .weekOfYear, value: delta, to: weekStart) { selectedDate = d }
+    }
+    private var canStage: Bool {
+        !exercise.trimmingCharacters(in: .whitespaces).isEmpty &&
+        Double(weight) != nil && Int(reps) != nil && Int(sets) != nil
+    }
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 12) {
+                header
+                dayChips
+                if !items.isEmpty { existingList }
+                form
+            }
+            .navigationTitle("Plan Workouts")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { onSave(selectedDate, items); dismiss() }
+                        .disabled(items.isEmpty)
+                }
+            }
+            .onAppear { if !preloadItems.isEmpty { items = preloadItems } }
+        }
     }
 
     private var header: some View {
-        let endOfWeek = weekDays.last ?? weekStart
+        let end = weekDays.last ?? weekStart
         return HStack {
             Button { shiftWeek(-1) } label: {
                 Image(systemName: "chevron.left.circle.fill").font(.title2)
-            }.buttonStyle(.plain)
-            Text("\(md(weekStart)) – \(md(endOfWeek))").font(.headline)
+            }
+            Text("\(md(weekStart)) – \(md(end))").font(.headline)
             Button { shiftWeek(1) } label: {
                 Image(systemName: "chevron.right.circle.fill").font(.title2)
-            }.buttonStyle(.plain)
+            }
             Spacer()
         }
         .padding(.horizontal)
@@ -692,14 +1265,14 @@ private struct WorkoutPlannerSheet: View {
     private var dayChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(weekDays, id: \.self) { day in
-                    let isSel = Calendar.current.isDate(day, inSameDayAs: selectedDate)
-                    Text(edd(day))
-                        .font(.subheadline).bold()
+                ForEach(weekDays, id: \.self) { d in
+                    let sel = Calendar.current.isDate(d, inSameDayAs: selectedDate)
+                    Text(edd(d))
+                        .font(.subheadline.bold())
                         .padding(.horizontal, 10).padding(.vertical, 6)
-                        .background(Capsule().fill(isSel ? Color.blue.opacity(0.22) : Color.white.opacity(0.95)))
-                        .overlay(Capsule().stroke(isSel ? Color.blue.opacity(0.6) : Color.black.opacity(0.08), lineWidth: 1))
-                        .onTapGesture { selectedDate = day }
+                        .background(Capsule().fill(sel ? Color.blue.opacity(0.22) : Color.white.opacity(0.95)))
+                        .overlay(Capsule().stroke(sel ? Color.blue.opacity(0.6) : Color.black.opacity(0.08), lineWidth: 1))
+                        .onTapGesture { selectedDate = d }
                 }
             }
             .padding(.horizontal)
@@ -707,53 +1280,45 @@ private struct WorkoutPlannerSheet: View {
     }
 
     private var existingList: some View {
-        Group {
-            if !items.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(items) { it in
-                        HStack {
-                            Image(systemName: it.muscle.icon).foregroundColor(it.muscle.tint)
-                            VStack(alignment: .leading) {
-                                Text(it.exercise).fontWeight(.semibold)
-                                Text("\(it.sets) sets • \(it.weight) lbs × \(it.reps) reps")
-                                    .foregroundColor(.secondary).font(.subheadline)
-                            }
-                            Spacer()
-                        }
-                        .padding(10)
-                        .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
-                        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.06), lineWidth: 1))
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(items) { it in
+                HStack {
+                    Image(systemName: it.muscle.icon).foregroundColor(it.muscle.tint)
+                    VStack(alignment: .leading) {
+                        Text(it.exercise).fontWeight(.semibold)
+                        Text("\(it.sets) sets • \(it.weight) lbs × \(it.reps) reps")
+                            .font(.subheadline).foregroundColor(.secondary)
                     }
+                    Spacer()
                 }
-                .padding(.horizontal)
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color.white))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.06), lineWidth: 1))
             }
         }
+        .padding(.horizontal)
     }
 
-    private var addForm: some View {
+    private var form: some View {
         VStack(spacing: 10) {
             HStack(spacing: 8) {
                 TextField("Exercise", text: $exercise)
                     .textInputAutocapitalization(.words)
                     .disableAutocorrection(true)
                 Menu {
-                    ForEach(MuscleGroup.allCases) { g in
-                        Button(g.title) { muscle = g }
-                    }
+                    ForEach(MuscleGroup.allCases) { g in Button(g.title) { muscle = g } }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: muscle.icon)
-                        Text(muscle.title).lineLimit(1)
+                        Text(muscle.title)
                         Image(systemName: "chevron.down").font(.caption)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.95)))
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 10)
+            .padding(.horizontal, 12).padding(.vertical, 10)
             .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.95)))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.06), lineWidth: 1))
 
@@ -764,8 +1329,7 @@ private struct WorkoutPlannerSheet: View {
             }
 
             TextField("Notes (optional)", text: $notes)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
+                .padding(.horizontal, 12).padding(.vertical, 10)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.95)))
                 .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.06), lineWidth: 1))
 
@@ -779,44 +1343,24 @@ private struct WorkoutPlannerSheet: View {
                 .background(canStage ? Color.blue : Color.blue.opacity(0.45))
                 .foregroundColor(.white)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
-                .shadow(color: .black.opacity(canStage ? 0.12 : 0.0), radius: 10, x: 0, y: 4)
+                .shadow(color: .black.opacity(canStage ? 0.12 : 0), radius: 10, x: 0, y: 4)
             }
             .disabled(!canStage)
+            .padding(.horizontal)
         }
-        .padding(.horizontal)
-    }
-
-    var body: some View {
-        NavigationView {
-            VStack(spacing: 12) {
-                header
-                dayChips
-                existingList
-                addForm
-            }
-            .navigationTitle("Plan Workouts")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        onSave(selectedDate, items)
-                        dismiss()
-                    }.disabled(items.isEmpty)
-                }
-            }
-            .onAppear { if !preloadItems.isEmpty { items = preloadItems } }
-        }
-    }
-
-    private var canStage: Bool {
-        !exercise.trimmingCharacters(in: .whitespaces).isEmpty &&
-        Double(weight) != nil && Int(reps) != nil && Int(sets) != nil
     }
 
     private func addStaged() {
-        guard canStage else { return }
-        items.append(PlannedItem(exercise: exercise, muscle: muscle, weight: weight, reps: reps, sets: sets, notes: notes))
+        guard canStage,
+              let _ = Double(weight),
+              let _ = Int(reps),
+              let _ = Int(sets) else { return }
+        items.append(PlannedItem(exercise: exercise,
+                                 muscle: muscle,
+                                 weight: weight,
+                                 reps: reps,
+                                 sets: sets,
+                                 notes: notes))
         exercise = ""; weight = ""; reps = ""; sets = ""; notes = ""
         UIImpactFeedbackGenerator(style: .soft).impactOccurred()
     }
@@ -825,48 +1369,14 @@ private struct WorkoutPlannerSheet: View {
     private func edd(_ d: Date) -> String { let f = DateFormatter(); f.dateFormat = "EEE d"; return f.string(from: d) }
 }
 
-// MARK: - Edit Set Sheet
-
-private struct EditSetSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var weightStr: String
-    @State private var repsStr: String
-    let onSave: (Double, Int) -> Void
-
-    init(set: WorkoutSet, onSave: @escaping (Double, Int) -> Void) {
-        _weightStr = State(initialValue: String(Int(set.weight)))
-        _repsStr = State(initialValue: String(set.reps))
-        self.onSave = onSave
-    }
-
-    var body: some View {
-        NavigationView {
-            Form {
-                TextField("Weight", text: $weightStr).keyboardType(.decimalPad)
-                TextField("Reps", text: $repsStr).keyboardType(.numberPad)
-            }
-            .navigationTitle("Edit Set")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
-                        if let w = Double(weightStr), let r = Int(repsStr) {
-                            onSave(w, r); dismiss()
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
+// =====================================
 // MARK: - Number Field
+// =====================================
 
 private struct NumberField: View {
     let placeholder: String
     @Binding var text: String
     init(placeholder: String, text: Binding<String>) { self.placeholder = placeholder; self._text = text }
-
     var body: some View {
         TextField(placeholder, text: $text)
             .keyboardType(.decimalPad)
@@ -875,13 +1385,14 @@ private struct NumberField: View {
             .frame(maxWidth: .infinity)
             .background(RoundedRectangle(cornerRadius: 12).fill(Color.white.opacity(0.95)))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.06), lineWidth: 1))
-            .onChange(of: text, initial: false) { _, new in
-                let filtered = new.filter { "0123456789.".contains($0) }
-                var dot = false, result = ""
+            .onChange(of: text) { newVal in
+                let filtered = newVal.filter { "0123456789.".contains($0) }
+                var dotSeen = false
+                var result = ""
                 for ch in filtered {
                     if ch == "." {
-                        if dot { continue }
-                        dot = true
+                        if dotSeen { continue }
+                        dotSeen = true
                     }
                     result.append(ch)
                 }
@@ -890,343 +1401,9 @@ private struct NumberField: View {
     }
 }
 
-// MARK: - Full Week Calendar (Google Calendar style)
-
-private struct CalendarEvent: Identifiable {
-    let id: UUID
-    let title: String
-    let start: Date
-    let end: Date
-    let color: Color
-    init(id: UUID = UUID(), title: String, start: Date, end: Date, color: Color) {
-        self.id = id; self.title = title; self.start = start; self.end = end; self.color = color
-    }
-}
-
-private struct WeekScheduleView: View {
-    @Environment(\.calendar) private var calendar
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.timeZone) private var timeZone
-
-    @Binding var isPresented: Bool
-    var allEntries: [WorkoutEntry]
-    var onAdd: () -> Void
-
-    @State private var anchorDate: Date = Date()
-    @State private var scrollToHour: Int? = nil
-
-    private let startHour = 5
-    private let endHour = 23
-    private let hourHeight: CGFloat = 56
-    private let columnSpacing: CGFloat = 2
-
-    private var weekDates: [Date] {
-        let start = calendar.dateInterval(of: .weekOfYear, for: anchorDate)?.start ?? anchorDate
-        return (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
-    }
-
-    private func normalizedEntries() -> [WorkoutEntry] {
-        // Ensure entries in current week have reasonable times (if all at midnight, distribute)
-        var byDay: [Date: [WorkoutEntry]] = [:]
-        for e in allEntries {
-            let day = calendar.startOfDay(for: e.date)
-            byDay[day, default: []].append(e)
-        }
-        var result: [WorkoutEntry] = []
-        for (day, entries) in byDay {
-            let midnightCount = entries.filter { calendar.component(.hour, from: $0.date) == 0 && calendar.component(.minute, from: $0.date) == 0 }.count
-            if midnightCount == entries.count {
-                // Distribute starting 8:30 AM increment 1h
-                let sorted = entries.sorted { $0.exercise < $1.exercise }
-                for (idx, e) in sorted.enumerated() {
-                    if let newDate = calendar.date(bySettingHour: 8 + idx, minute: 30, second: 0, of: day) {
-                        var copy = e
-                        copy.date = newDate
-                        result.append(copy)
-                    } else {
-                        result.append(e)
-                    }
-                }
-            } else {
-                result.append(contentsOf: entries)
-            }
-        }
-        return result
-    }
-
-    private var events: [CalendarEvent] {
-        let normalized = normalizedEntries()
-        let weekSet = Set(weekDates.map { calendar.startOfDay(for: $0) })
-        return normalized
-            .filter { weekSet.contains(calendar.startOfDay(for: $0.date)) }
-            .map { entry in
-                let start = entry.date
-                let end = calendar.date(byAdding: .minute, value: 60, to: start) ?? start.addingTimeInterval(3600)
-                return CalendarEvent(title: entry.exercise, start: start, end: end, color: entry.muscle.tint)
-            }
-    }
-
-    private func events(on day: Date) -> [CalendarEvent] {
-        let startOfDay = calendar.startOfDay(for: day)
-        return events.filter { calendar.isDate($0.start, inSameDayAs: startOfDay) }
-    }
-
-    private var weekRangeTitle: String {
-        guard let first = weekDates.first, let last = weekDates.last else { return "" }
-        let df1 = DateFormatter(); df1.dateFormat = "MMM d"
-        let df2 = DateFormatter(); df2.dateFormat = "d"
-        let year = calendar.component(.year, from: first)
-        if calendar.component(.month, from: first) == calendar.component(.month, from: last) {
-            return "\(df1.string(from: first)) – \(df2.string(from: last)) \(year)"
-        } else {
-            return "\(df1.string(from: first)) – \(df1.string(from: last)) \(year)"
-        }
-    }
-
-    var body: some View {
-        ZStack {
-            AppTheme.gradient.ignoresSafeArea()
-
-            VStack(spacing: 0) {
-                header
-                Divider().overlay(Color.white.opacity(0.25))
-
-                timeline
-            }
-        }
-        .onAppear {
-            scrollToHour = calendar.component(.hour, from: Date())
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: 12) {
-            Button("Today") { withAnimation { anchorDate = Date() } }
-                .font(.subheadline.weight(.semibold))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(Color.white.opacity(0.15), in: Capsule())
-
-            HStack(spacing: 0) {
-                Button {
-                    shiftWeek(-1)
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                }
-                Button {
-                    shiftWeek(1)
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                }
-            }
-            .background(.ultraThinMaterial, in: Capsule())
-            .font(.subheadline.weight(.semibold))
-
-            Text(weekRangeTitle)
-                .font(.headline)
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-
-            Spacer()
-
-            Button {
-                onAdd()
-            } label: {
-                Image(systemName: "plus.circle.fill")
-                    .font(.title2)
-            }
-            .padding(.trailing, 4)
-
-            Button {
-                isPresented = false
-            } label: {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.title2)
-            }
-        }
-        .foregroundColor(.white)
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.thinMaterial)
-    }
-
-    private var timeline: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: 0) {
-                    dayHeaderRow
-                    ZStack(alignment: .topLeading) {
-                        hourLines
-                        dayColumnsLayer
-                    }
-                }
-                .background(Color.black.opacity(0.15))
-                .onChange(of: scrollToHour) { _, hour in
-                    guard let hour else { return }
-                    withAnimation {
-                        proxy.scrollTo("hour-\(hour)", anchor: .top)
-                    }
-                }
-            }
-        }
-    }
-
-    private var dayHeaderRow: some View {
-        HStack(spacing: columnSpacing) {
-            Text("") // spacer for hour label column
-                .frame(width: 50)
-            ForEach(weekDates, id: \.self) { day in
-                VStack {
-                    let isToday = calendar.isDateInToday(day)
-                    Text(weekdayFormatter.string(from: day).uppercased())
-                        .font(.caption2)
-                        .foregroundColor(.white.opacity(0.7))
-                    Text(dayNumberFormatter.string(from: day))
-                        .font(.system(size: 18, weight: .semibold))
-                        .padding(6)
-                        .background(
-                            Circle()
-                                .fill(isToday ? Color.white.opacity(0.25) : Color.clear)
-                        )
-                }
-                .frame(maxWidth: .infinity)
-            }
-        }
-        .padding(.horizontal, 4)
-        .padding(.top, 6)
-        .padding(.bottom, 4)
-        .background(Color.white.opacity(0.05))
-    }
-
-    private var hourLines: some View {
-        VStack(spacing: 0) {
-            ForEach(startHour...endHour, id: \.self) { hour in
-                HStack(alignment: .top, spacing: 0) {
-                    Text(hourLabel(hour))
-                        .font(.caption2)
-                        .foregroundColor(.white.opacity(0.6))
-                        .frame(width: 50, alignment: .trailing)
-                        .padding(.trailing, 4)
-                        .padding(.top, -6)
-                        .id("hour-\(hour)")
-                    Rectangle()
-                        .fill(Color.white.opacity(hour == startHour ? 0.35 : 0.12))
-                        .frame(height: 1)
-                        .overlay(
-                            Rectangle()
-                                .fill(Color.white.opacity(0.05))
-                                .frame(height: hourHeight - 1)
-                                .offset(y: 1),
-                            alignment: .top
-                        )
-                }
-                .frame(height: hourHeight)
-            }
-        }
-    }
-
-    private var dayColumnsLayer: some View {
-        GeometryReader { geo in
-            let totalWidth = geo.size.width
-            let dayColumnWidth = (totalWidth - 50 - (columnSpacing * CGFloat(weekDates.count - 1))) / CGFloat(weekDates.count)
-            HStack(spacing: columnSpacing) {
-                Color.clear.frame(width: 50)
-                ForEach(weekDates, id: \.self) { day in
-                    ZStack {
-                        // Vertical separator
-                        Rectangle()
-                            .fill(Color.white.opacity(0.06))
-                            .frame(width: 1)
-                            .offset(x: -dayColumnWidth/2)
-                        // Events
-                        ForEach(events(on: day)) { event in
-                            EventBlock(event: event,
-                                       startHour: startHour,
-                                       endHour: endHour,
-                                       hourHeight: hourHeight)
-                        }
-                    }
-                    .frame(width: dayColumnWidth, alignment: .top)
-                }
-            }
-        }
-        .padding(.top, (hourHeight - 1) / 2) // align events
-    }
-
-    private func shiftWeek(_ delta: Int) {
-        if let new = calendar.date(byAdding: .weekOfYear, value: delta, to: anchorDate) {
-            anchorDate = new
-        }
-    }
-
-    private func hourLabel(_ hour: Int) -> String {
-        let h = hour % 24
-        if h == 0 { return "12 AM" }
-        if h < 12 { return "\(h) AM" }
-        if h == 12 { return "12 PM" }
-        return "\(h - 12) PM"
-    }
-
-    private var weekdayFormatter: DateFormatter {
-        let f = DateFormatter()
-        f.dateFormat = "EEE"
-        return f
-    }
-    private var dayNumberFormatter: DateFormatter {
-        let f = DateFormatter()
-        f.dateFormat = "d"
-        return f
-    }
-
-    private struct EventBlock: View {
-        let event: CalendarEvent
-        let startHour: Int
-        let endHour: Int
-        let hourHeight: CGFloat
-
-        var durationHours: CGFloat {
-            max(0.5, CGFloat(event.end.timeIntervalSince(event.start)) / 3600)
-        }
-        var topOffset: CGFloat {
-            let h = Calendar.current.component(.hour, from: event.start)
-            let m = Calendar.current.component(.minute, from: event.start)
-            let fractional = CGFloat(h - startHour) + CGFloat(m) / 60
-            return fractional * hourHeight
-        }
-
-        var body: some View {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(event.title)
-                    .font(.caption.bold())
-                    .lineLimit(1)
-                Text(timeFormatter.string(from: event.start))
-                    .font(.caption2)
-                    .opacity(0.8)
-            }
-            .padding(6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(event.color.opacity(0.85))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.3), lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-            .shadow(color: event.color.opacity(0.4), radius: 4, x: 0, y: 2)
-            .frame(height: durationHours * hourHeight)
-            .offset(y: topOffset)
-            .padding(.horizontal, 2)
-        }
-
-        private var timeFormatter: DateFormatter {
-            let f = DateFormatter()
-            f.dateFormat = "h:mm a"
-            return f
-        }
-    }
-}
-
-// MARK: - Shim views
+// =====================================
+// MARK: - Shim Views
+// =====================================
 
 struct WorkoutsView: View { var body: some View { WorkoutView() } }
 
